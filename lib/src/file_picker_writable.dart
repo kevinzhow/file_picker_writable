@@ -74,6 +74,121 @@ class FileInfo {
   String toJsonString() => json.encode(toJson());
 }
 
+/// Contains information about a user selected directory and its top-level
+/// files.
+class DirectoryInfo {
+  DirectoryInfo({
+    required this.name,
+    required this.uri,
+    required this.identifier,
+    required this.files,
+  });
+
+  static DirectoryInfo fromJson(Map<String, dynamic> json) {
+    final rawFiles = json['files'] as List<dynamic>;
+    return DirectoryInfo(
+      name: json['name'] as String,
+      uri: json['uri'] as String,
+      identifier: json['identifier'] as String,
+      files: rawFiles
+          .map(
+            (dynamic item) => FileInfo.fromJson(
+              Map<String, dynamic>.from(item as Map<dynamic, dynamic>),
+            ),
+          )
+          .toList(),
+    );
+  }
+
+  static DirectoryInfo fromJsonString(String jsonString) =>
+      fromJson(json.decode(jsonString) as Map<String, dynamic>);
+
+  /// Display name of the selected directory.
+  final String name;
+
+  /// Platform dependent URI for the directory.
+  final String uri;
+
+  /// Identifier representing the selected directory.
+  final String identifier;
+
+  /// Top-level files contained in the selected directory.
+  final List<FileInfo> files;
+
+  @override
+  String toString() => 'DirectoryInfo{${toJson()}}';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'uri': uri,
+        'identifier': identifier,
+        'files': files.map((file) => file.toJson()).toList(),
+      };
+
+  /// Serializes this data into a json string for easy serialization.
+  /// Can be read back using [fromJsonString].
+  String toJsonString() => json.encode(toJson());
+}
+
+/// Contains either a user selected [FileInfo] or a user selected
+/// [DirectoryInfo] returned from [FilePickerWritable.openFileOrDirectory].
+class PickedFileOrDirectory {
+  const PickedFileOrDirectory.file(FileInfo this.file) : directory = null;
+
+  const PickedFileOrDirectory.directory(DirectoryInfo this.directory)
+      : file = null;
+
+  final FileInfo? file;
+  final DirectoryInfo? directory;
+
+  bool get isDirectory => directory != null;
+  bool get isFile => file != null;
+
+  static PickedFileOrDirectory fromJson(Map<String, dynamic> json) {
+    final type = json['type'];
+    if (type == 'file') {
+      final rawFile = json['file'];
+      if (rawFile is! Map<dynamic, dynamic>) {
+        throw const FormatException(
+          'Expected a map in "file" for PickedFileOrDirectory of type "file".',
+        );
+      }
+      return PickedFileOrDirectory.file(
+        FileInfo.fromJson(Map<String, dynamic>.from(rawFile)),
+      );
+    }
+    if (type == 'directory') {
+      final rawDirectory = json['directory'];
+      if (rawDirectory is! Map<dynamic, dynamic>) {
+        throw const FormatException(
+          'Expected a map in "directory" for PickedFileOrDirectory of type "directory".',
+        );
+      }
+      return PickedFileOrDirectory.directory(
+        DirectoryInfo.fromJson(Map<String, dynamic>.from(rawDirectory)),
+      );
+    }
+    throw FormatException('Unknown PickedFileOrDirectory type: $type');
+  }
+
+  Map<String, dynamic> toJson() {
+    final dir = directory;
+    if (dir != null) {
+      return <String, dynamic>{
+        'type': 'directory',
+        'directory': dir.toJson(),
+      };
+    }
+    return <String, dynamic>{
+      'type': 'file',
+      'file': file!.toJson(),
+    };
+  }
+
+  @override
+  String toString() => 'PickedFileOrDirectory{${toJson()}}';
+}
+
 typedef FileReader<T> = Future<T> Function(FileInfo fileInfo, File file);
 
 /// Singleton to accessing services of the FilePickerWritable plugin.
@@ -82,6 +197,8 @@ typedef FileReader<T> = Future<T> Function(FileInfo fileInfo, File file);
 ///
 /// * Open a file picker to let the user pick an existing
 ///   file: [openFile]
+/// * Open a directory picker to let the user pick a directory and list its
+///   top-level files: [openDirectory]
 /// * Open a file picker to let the user pick a location for creating
 ///   a new file: [openFileForCreate]
 /// * Write a previously picked file [writeFileWithIdentifier]
@@ -200,6 +317,33 @@ class FilePickerWritable {
     }
   }
 
+  /// Shows a directory picker so the user can select a folder and returns a
+  /// [DirectoryInfo] containing the directory metadata and its top-level files,
+  /// or `null` if the user cancelled the picker.
+  Future<DirectoryInfo?> openDirectory() async {
+    _logger.finest('openDirectory()');
+    final result = await _channel
+        .invokeMethod<Map<Object?, Object?>>('openDirectoryPicker');
+    if (result == null) {
+      _logger.finer('User cancelled directory picker.');
+      return null;
+    }
+    return DirectoryInfo.fromJson(Map<String, dynamic>.from(result));
+  }
+
+  /// Shows a unified picker so the user can select either a file or a folder,
+  /// returning a [PickedFileOrDirectory], or `null` if the user cancelled.
+  Future<PickedFileOrDirectory?> openFileOrDirectory() async {
+    _logger.finest('openFileOrDirectory()');
+    final result = await _channel
+        .invokeMethod<Map<Object?, Object?>>('openFileOrDirectoryPicker');
+    if (result == null) {
+      _logger.finer('User cancelled unified picker.');
+      return null;
+    }
+    return PickedFileOrDirectory.fromJson(Map<String, dynamic>.from(result));
+  }
+
   /// Opens a file picker for the user to create a file.
   /// It suggests an [fileName] file name and creates a file with the
   /// contents written to the temp file by [writer].
@@ -227,18 +371,18 @@ class FilePickerWritable {
   /// Reads the file previously picked by the user.
   /// Expects a [FileInfo.identifier] string for [identifier].
   ///
-  /// On iOS a failure is a [PlatformException] whose `code` names the reason:
-  /// `FileNotFound`, `PermissionDenied`, `BookmarkInvalid`,
-  /// `FileNotDownloaded`, `ProviderUnavailable` or `UnknownError`. Its
+  /// On iOS and macOS a failure is a [PlatformException] whose `code` names
+  /// the reason: `FileNotFound`, `PermissionDenied`, `BookmarkInvalid`,
+  /// `FileNotDownloaded`, `ProviderUnavailable`, or `UnknownError`. Its
   /// `details` map holds `stage`, `domain`, `code`, `underlyingDomain`,
   /// `underlyingCode`, `isStale`, `startAccessing`, `fileName` (last path
-  /// component only) and `downloadingStatus` where known.
+  /// component only), `downloadingStatus`, and `icloudDownloadError`
+  /// (`failed` or `timeout`) where known.
   ///
   Future<T> readFile<T>({
     required String identifier,
     required FileReader<T> reader,
   }) async {
-    _logger.finest('readFile()');
     _logger.finest('readFile()');
     final result = await _channel.invokeMapMethod<String, String>(
         'readFileWithIdentifier', {'identifier': identifier});
